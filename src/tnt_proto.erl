@@ -25,7 +25,6 @@
 %% API: requests
 -export([
     request_auth/3,
-    request_select/6,
     request_select/3,
     request_insert/2,
     request_replace/2,
@@ -79,6 +78,7 @@
 -define(IPROTO_OFFSET,       16#13).
 -define(IPROTO_ITERATOR,     16#14).
 -define(IPROTO_INDEX_BASE,   16#15).
+-define(IPROTO_FETCH_POSITION, 16#1F). %% MP_BOOL
 -define(IPROTO_KEY,          16#20).
 -define(IPROTO_TUPLE,        16#21).
 -define(IPROTO_FUNC_NAME,    16#22).
@@ -87,9 +87,19 @@
 -define(IPROTO_CLUSTER_UUID, 16#25).
 -define(IPROTO_EXPR,         16#27).
 -define(IPROTO_OPS,          16#28).
+-define(IPROTO_AFTER_POSITION, 16#2E). %% MP_STR
+-define(IPROTO_AFTER_TUPLE,  16#2F). %% MP_ARRAY
 -define(IPROTO_DATA,         16#30).
 -define(IPROTO_ERROR_24,     16#31).
+-define(IPROTO_POSITION,     16#35). %% MP_STR
 -define(IPROTO_ERROR,        16#52).
+
+-define(DEFAULT_SELECT_PARAMS, #{
+    index_id => 0,
+    iterator => ?ITERATOR_EQ,
+    limit => ?SELECT_LIMIT,
+    offset => 0
+}).
 
 %% Types
 
@@ -218,6 +228,10 @@ make_reply_ok(Type, [{?IPROTO_DATA, [V]}]) when Type =/= ?REQUEST_TYPE_SELECT ->
     V;
 make_reply_ok(_Type, [{?IPROTO_DATA, Body}]) ->
     Body.
+%;
+%%% TODO: ?????
+%make_reply_ok(_Type, [{?IPROTO_DATA, Body}, {?IPROTO_POSITION, Pos}]) ->
+%    {Body, Pos}.
 
 -spec get_request_type(request()) -> request_type().
 get_request_type({Type, _}) ->
@@ -236,30 +250,12 @@ request_auth(Username, Password, <<Salt:20/binary, _/binary>>) ->
 
 %%
 
--spec request_select(SpaceID, IndexID, Key, It, Limit, Offs) -> request() when
-    SpaceID :: space_id(),
-    IndexID :: index_id(),
-    Key :: key(),
-    It :: non_neg_integer(),
-    Limit :: pos_integer(),
-    Offs :: non_neg_integer().
-request_select(SpaceID, IndexID, Key, It, Limit, Offs) ->
-    make_request(?REQUEST_TYPE_SELECT, [
-        {?IPROTO_SPACE_ID, SpaceID},
-        {?IPROTO_INDEX_ID, IndexID},
-        {?IPROTO_LIMIT, Limit},
-        {?IPROTO_OFFSET, Offs},
-        {?IPROTO_ITERATOR, It},
-        {?IPROTO_KEY, Key}
-    ]).
-
 -spec request_select(space_id(), key(), map()) -> request().
-request_select(SpaceID, Key, Params) ->
-    IndexID = maps:get(index_id, Params, 0),
-    It = maps:get(iterator, Params, ?ITERATOR_EQ),
-    Limit = maps:get(limit, Params, ?SELECT_LIMIT),
-    Offs = maps:get(offset, Params, 0),
-    request_select(SpaceID, IndexID, Key, It, Limit, Offs).
+request_select(SpaceID, Key, Params0) ->
+    Params = maps:merge(?DEFAULT_SELECT_PARAMS, Params0),
+    Basic = [{?IPROTO_SPACE_ID, SpaceID}, {?IPROTO_KEY, Key}],
+    Proto = build_select_proto(maps:to_list(Params), Basic),
+    make_request(?REQUEST_TYPE_SELECT, Proto).
 
 -spec request_insert(space_id(), tnt_tuple()) -> request().
 request_insert(SpaceID, Tuple) ->
@@ -331,3 +327,27 @@ scramble(Salt, Hash1) ->
     Hash2 = crypto:hash(sha, Hash1),
     HashFinal = crypto:hash(sha, <<Salt/binary, Hash2/binary>>),
     crypto:exor(Hash1, HashFinal).
+
+build_select_proto([], Proto) ->
+    lists:reverse(Proto);
+build_select_proto([{index_id, V} | Rest], Proto) ->
+    build_select_proto(Rest, [{?IPROTO_INDEX_ID, max(0, V)} | Proto]);
+build_select_proto([{iterator, V} | Rest], Proto) ->
+    build_select_proto(Rest, [{?IPROTO_ITERATOR, V} | Proto]);
+build_select_proto([{limit, V} | Rest], Proto) ->
+    build_select_proto(Rest, [{?IPROTO_LIMIT, max(1, min(?SELECT_LIMIT, V))} | Proto]);
+build_select_proto([{offset, V} | Rest], Proto) ->
+    build_select_proto(Rest, [{?IPROTO_OFFSET, max(0, V)} | Proto]);
+build_select_proto([{next, [_ | _] = V} | Rest], Proto) ->
+    build_select_proto(Rest, [{?IPROTO_AFTER_TUPLE, V} | Proto]);
+build_select_proto([_ | Rest], Proto) ->
+    build_select_proto(Rest, Proto).
+
+%build_select_proto([{fetch_pos, V} | Rest], Proto0) ->
+%    Proto = case V of
+%        true ->
+%            [{?IPROTO_FETCH_POSITION, true} | Proto0];
+%        _ ->
+%            Proto0
+%    end,
+%    build_select_proto(Rest, Proto).

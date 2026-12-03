@@ -19,12 +19,21 @@ proto_test_() ->
         end
     }.
 
+-spec select_test() -> _.
+select_test() ->
+    Req = tnt_proto:request_select(1, [0], #{}),
+    ?assert(is_tuple(Req)),
+    {Code, Payload} = Req,
+    ?assert(is_integer(Code)),
+    ?assert(is_binary(Payload)),
+    {ok, Unpacked} = msgpack:unpack(Payload, [{map_format, jsx}]),
+    ?assertEqual(6, length(Unpacked)).
+
 %%-- internals ----------------------------------------------------------------
 
 -spec proto_test_setup() -> list(test_case()).
 proto_test_setup() ->
     [
-        {"select",  fun tnt_proto:request_select/6, [1, 0, [0], 0, 1, 0]},
         {"insert",  fun tnt_proto:request_insert/2, [1, [0, 1]]},
         {"replace", fun tnt_proto:request_replace/2, [1, [0, 1]]},
         {"upsert",  fun tnt_proto:request_upsert/3, [1, [0, 1], []]},

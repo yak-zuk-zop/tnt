@@ -56,26 +56,52 @@ Args = [
 
 {ok, [1, "one"]} = tnt:insert_sync(Conn, 512, [1, "one"]).
 {ok, [2, <<"two">>]} = tnt:insert_sync(Conn, 512, [2, <<"two">>]).
+{ok, [3, <<"three">>]} = tnt:insert_sync(Conn, 512, [3, <<"three">>]).
+{ok, [4, <<"four">>]} = tnt:insert_sync(Conn, 512, [4, <<"four">>]).
 
 %%---- select
 
 {ok, [[1, "one"]]} = tnt:select_sync(Conn, 512, [1]).
 %% or
-Params1 = #{
+SelectParams = #{
     index_id => 0,             %% IndexId (default: 0)
     limit    => ?SELECT_LIMIT, %%
     offset   => 0,             %% offset (default: 0)
     iterator => ?ITERATOR_EQ   %%
 },
-{ok, [[1, "one"]]} = tnt:select_sync(Conn, 512, [1], Params1).
+{ok, [[1, "one"]]} = tnt:select_sync(Conn, 512, [1], SelectParams).
 
-%%---- select non existing key
+%% select non existing key
 
 {ok, []} = tnt:select_sync(Conn, 512, [10]).
 
 %% select all
 
-{ok, [[1, "one"], [2, <<"two">>]]} = tnt:select_sync(Conn, 512, []).
+{ok, [
+    [1, "one"],
+    [2, <<"two">>],
+    [3, <<"three">>],
+    [4, <<"four">>]
+]} = tnt:select_sync(Conn, 512, []).
+
+%% pagination
+
+PageParams = #{
+    iterator => ?ITERATOR_ALL,
+    limit => 2
+}.
+
+{ok,[
+    [1,"one"],
+    [2,<<"two">>]
+]} = tnt:select_sync(Conn, 512, [], PageParams).
+
+{ok,[
+    [3,<<"three">>],
+    [4,<<"four">>]
+]} = tnt:select_sync(Conn, 512, [], PageParams#{next => [2, <<"two">>]}).
+
+%% or simply PageParams#{next => [2]}
 
 %%---- replace/update
 
@@ -85,29 +111,29 @@ Op1 = [<<$=>>, 1, <<"due">>], %% or ?OP_ASSIGN(1, <<"due">>),
 {ok, [2, <<"due">>]} = tnt:update_sync(Conn, 512, [2], [Op1]).
 
 %% or
-Params2 = #{
+UpdateParams = #{
     index_id => 0 %% IndexId (default: 0)
 },
-{ok, [2, "due"]} = tnt:update_sync(Conn, 512, [2], [Op1], Params2).
+{ok, [2, "due"]} = tnt:update_sync(Conn, 512, [2], [Op1], UpdateParams).
 
 %%---- upsert
 
-Op2 = [<<$=>>, 1, <<"three">>], %% or ?OP_ASSIGN(1, <<"three">>),
-Row = [3, "three"],
+Op2 = [<<$=>>, 1, <<"five">>], %% or ?OP_ASSIGN(1, <<"five">>),
+Row = [5, "five"],
 {ok, []} = tnt:upsert_sync(Conn, 512, Row, [Op2]).
-{ok, [[3, "three"]]} = tnt:select_sync(Conn, 512, [3]).
+{ok, [[5, "five"]]} = tnt:select_sync(Conn, 512, [5]).
 {ok, []} = tnt:upsert_sync(Conn, 512, Row, [Op2]).
-{ok, [[3, <<"three">>]]} = tnt:select_sync(Conn, 512, [3]).
+{ok, [[5, <<"five">>]]} = tnt:select_sync(Conn, 512, [5]).
 
 %%---- delete
 
 {ok, [1, "uno"]} = tnt:delete_sync(Conn, 512, [1]).
 
 %% or
-Params = #{
+DeleteParams = #{
     index_id => 0 %% IndexId (default: 0)
 },
-{ok, [1, "uno"]} = tnt:delete_sync(Conn, 512, [1], Params).
+{ok, [1, "uno"]} = tnt:delete_sync(Conn, 512, [1], DeleteParams).
 
 %% deletion of a non-existent key
 {ok, []} = tnt:delete_sync(Conn, 512, [1]).
@@ -129,6 +155,10 @@ return s.id">>.
 {ok, 512} = tnt:eval_sync(Conn, Query).
 
 tnt:eval_sync(Conn, <<"return box.space[512]:len()">>).
+
+%% or
+
+tnt:eval_sync(Conn, <<"return box.space[...]:len()">>, [512]).
 
 %%---- call
 
