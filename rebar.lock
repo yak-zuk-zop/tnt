@@ -1,5 +1,4 @@
-{"1.2.0",
 [{<<"msgpack">>,
   {git,"https://github.com/yak-zuk-zop/msgpack.git",
-       {ref,"ca0d0c6256aa76d33d45be771f80d7d397caf3a9"}},
-  0}]}.
+       {ref,"04560c793bebcdfedc78a47bd66cfa3825d5c3f4"}},
+  0}].
