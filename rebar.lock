@@ -1,4 +1,4 @@
 [{<<"msgpack">>,
-  {git,"https://github.com/msgpack/msgpack-erlang.git",
-       {ref,"9a1b4d84754551133ed0ae3b68b3ac309e21af5c"}},
+  {git,"https://github.com/yak-zuk-zop/msgpack.git",
+       {ref,"04560c793bebcdfedc78a47bd66cfa3825d5c3f4"}},
   0}].

@@ -2,6 +2,7 @@
 
 -include_lib("kernel/include/logger.hrl").
 -include("tnt.hrl").
+-include("tnt_int.hrl").
 
 -behaviour(gen_statem).
 
@@ -104,7 +105,11 @@
 -type socket_options() :: [gen_tcp:option()].
 -type client() :: pid().
 -type mayhap(T) :: T | undefined.
--type decode_result() :: {ok, tuple(), binary()} | {error, any()}.
+-type context() :: #context{}.
+-type decode_result() ::
+    {ok, context(), binary()} |
+    {error, context()} |
+    {error, any()}.
 -type options() :: [
     {host, host()} |
     {port, portnum()} |
@@ -281,12 +286,11 @@ connected(info, {tcp_closed, Socket}, Data = #data{socket = Socket}) ->
 
 connected(info, {tcp, Socket, RxData}, #data{socket = Socket} = Data) ->
     Bin = <<(Data#data.buffer)/binary, RxData/binary>>,
-    Res = case tnt_proto:decode(Bin) of
-        {wait, Sz} ->
-            ?LOG_DEBUG("Rx(~tp); incomplete (expected: ~tp bytes)",
-                [byte_size(RxData), Sz]
-            ),
-            recv_and_decode(Socket, Sz, Bin, Data#data.response_timeout);
+    Res = case tnt_proto:decode(Bin, tnt_proto:build_context()) of
+        {wait, #context{wait = ExpSz} = Ctx} ->
+            RxSz = byte_size(RxData),
+            ?LOG_DEBUG("Rx(~tp); incomplete (expected: ~tp bytes)", [RxSz, ExpSz]),
+            recv_and_decode(Socket, Ctx, Data#data.response_timeout);
         Else ->
             Else
     end,
@@ -310,30 +314,39 @@ connected(internal, process_queue, #data{sync = Sync, pending = Queue} = Data) -
             keep_state_and_data;
 
         {{value, Req = #request{msg = Msg, ref = Ref}}, Q} ->
-            TxData = tnt_proto:encode(Msg, Sync),
-            Socket = Data#data.socket,
-            case gen_tcp:send(Socket, TxData) of
-                ok ->
-                    Holders = Data#data.holders,
-                    DataUpd = Data#data{
-                        pending = Q,
-                        holders = Holders#{Sync => Req},
-                        sync = tnt_proto:next_sync(Sync)
-                    },
-                    ok = inet:setopts(Socket, [{active, once}]),
-                    {keep_state, DataUpd};
-
-                {error, Err} ->
-                    ?LOG_ERROR("Failed to send(~tp) ~tp:~p with ~p", [
-                        Sync, tnt_proto:get_request_type(Msg), Ref, Err
-                    ]),
-                    {next_state, disconnected, Data}
+            try
+                TxData = tnt_proto:encode(Msg, Sync),
+                Socket = Data#data.socket,
+                case gen_tcp:send(Socket, TxData) of
+                    ok ->
+                        Holders = Data#data.holders,
+                        DataUpd = Data#data{
+                            pending = Q,
+                            holders = Holders#{Sync => Req},
+                            sync = tnt_proto:next_sync(Sync)
+                        },
+                        ok = inet:setopts(Socket, [{active, once}]),
+                        {keep_state, DataUpd};
+                    {error, Reason} ->
+                        ?LOG_ERROR("Failed to send(~tp) ~tp:~p with ~p", [
+                            Sync, tnt_proto:get_request_type(Msg), Ref, Reason
+                        ]),
+                        %reply(cancel_req_timer(Req), Err),
+                        {next_state, disconnected, Data}
+                end
+            catch
+                error:What:STrace ->
+                    ?LOG_ERROR("Exception(~p) occured. Stacktrace: ~p", [What, STrace]),
+                    reply(cancel_req_timer(Req), {error, What}),
+                    {keep_state, Data#data{
+                        pending = Q
+                    }}
             end
     end.
 
 %%-- internals ----------------------------------------------------------------
 
--spec reply(integer(), tnt_proto:proto(), request()) -> ok.
+-spec reply(tnt_proto:code(), tnt_proto:proto(), request()) -> ok.
 reply(?IPROTO_OK, Body, Req) ->
     Type = tnt_proto:get_request_type(Req#request.msg),
     Reply = {ok, tnt_proto:make_reply_ok(Type, Body)},
@@ -372,12 +385,12 @@ maybe_introduce(Socket, Data = #data{credits = {User, Pwd}}, Salt) ->
         AuthReq = tnt_proto:request_auth(User, Pwd, Salt),
         TxData = tnt_proto:encode(AuthReq, Sync),
         case send_sync_and_decode(Socket, TxData, Timeout) of
-            {ok, {?IPROTO_OK, _Sync, _SchemaID, ?IPROTO_BODY_OK}, Tail} ->
+            {ok, #context{code = ?IPROTO_OK, msg = ?IPROTO_BODY_OK}, Tail} ->
                 {ok, Data#data{
                     buffer = Tail,
                     sync = tnt_proto:next_sync(Sync)
                 }};
-            {ok, {Code, _Sync, _SchemaID, Body}, Tail} ->
+            {ok, #context{code = Code, msg = Body}, Tail} ->
                 ?LOG_ERROR("Auth failed with: ~p", [tnt_proto:get_error(Code, Body)]),
                 {error, Data#data{
                     buffer = Tail
@@ -397,15 +410,23 @@ maybe_introduce(_, Data, _) ->
     }}.
 
 -spec handle_response(decode_result(), data()) -> data().
-handle_response({ok, {Code, Sync, _SchemaID, Body}, Tail}, Data) ->
+handle_response({ok, #context{sync = Sync} = Ctx, Tail}, Data) ->
     case maps:take(Sync, Data#data.holders) of
         {Req, HoldersUpd} ->
-            _ = erlang:cancel_timer(Req#request.timer),
-            reply(Code, Body, Req#request{timer = undefined}),
+            reply(Ctx#context.code, Ctx#context.msg, cancel_req_timer(Req)),
             Data#data{buffer = Tail, holders = HoldersUpd};
         error ->
             ?LOG_ERROR("Failed to find owner by sync(~p)", [Sync]),
             Data#data{buffer = Tail}
+    end;
+handle_response({error, #context{sync = Sync} = Ctx}, Data) when is_integer(Sync) ->
+    case maps:take(Sync, Data#data.holders) of
+        {Req, HoldersUpd} ->
+            reply(cancel_req_timer(Req), {error, Ctx#context.msg}),
+            Data#data{buffer = <<>>, holders = HoldersUpd};
+        error ->
+            ?LOG_ERROR("Failed to find owner by sync(~p)", [Sync]),
+            Data#data{buffer = <<>>}
     end;
 handle_response({error, Reason}, Data) ->
     ?LOG_ERROR("Failed to decode with: ~p", [Reason]),
@@ -419,28 +440,35 @@ handle_response({error, Reason}, Data) ->
     Timeout :: timeout(),
     Result :: decode_result().
 send_sync_and_decode(Socket, TxData, Timeout) ->
+    Begin = os:timestamp(),
     case gen_tcp:send(Socket, TxData) of
         ok ->
-            recv_and_decode(Socket, 0, <<>>, Timeout);
+            ?LOG_DEBUG("Tx(~p)", [byte_size(TxData)]),
+            Ctx = tnt_proto:build_context(),
+            TimeoutUpd = reduce_timeout(Timeout, Begin),
+            recv_and_decode(Socket, Ctx, TimeoutUpd);
         {error, _} = Err ->
             Err
     end.
 
--spec recv_and_decode(Socket, Size, Bin, Timeout) -> Result when
+-spec recv_and_decode(Socket, Ctx, Timeout) -> Result when
     Socket :: gen_tcp:socket(),
-    Size :: non_neg_integer(),
-    Bin :: binary(),
+    Ctx :: context(),
     Timeout :: timeout(),
     Result :: decode_result().
-recv_and_decode(Socket, Size, Bin, Timeout) ->
+recv_and_decode(_Socket, _Ctx, 0) ->
+    {error, timeout};
+recv_and_decode(Socket, #context{wait = SizeLeft} = Ctx, Timeout) ->
+    ?LOG_DEBUG("Ctx: ~p", [Ctx]),
     Begin = os:timestamp(),
-    case gen_tcp:recv(Socket, min(Size, 16#400000), Timeout) of
+    case gen_tcp:recv(Socket, min(SizeLeft, 16#400000), Timeout) of
         {ok, RxData} ->
-            ?LOG_DEBUG("Rx(~p)", [byte_size(RxData)]),
-            Acc = <<Bin/binary, RxData/binary>>,
-            case tnt_proto:decode(Acc) of
-                {wait, Sz} ->
-                    recv_and_decode(Socket, Sz, Acc, reduce_timeout(Timeout, Begin));
+            RxSz = byte_size(RxData),
+            ?LOG_DEBUG("Rx(~p)", [RxSz]),
+            case tnt_proto:decode(RxData, Ctx) of
+                {wait, CtxUpd} ->
+                    TimeoutUpd = reduce_timeout(Timeout, Begin),
+                    recv_and_decode(Socket, CtxUpd, TimeoutUpd);
                 Else ->
                     Else
             end;
@@ -448,9 +476,9 @@ recv_and_decode(Socket, Size, Bin, Timeout) ->
             Err
     end.
 
--spec reduce_timeout(timeout(), erlang: timestamp()) -> timeout().
+-spec reduce_timeout(timeout(), erlang:timestamp()) -> timeout().
 reduce_timeout(Timeout, Begin) when is_integer(Timeout) ->
-    Timeout - timer:now_diff(os:timestamp(), Begin) div 1000;
+    max(0, Timeout - timer:now_diff(os:timestamp(), Begin) div 1000);
 reduce_timeout(infinity = T, _) ->
     T.
 
@@ -508,6 +536,13 @@ create_req_timer(Req, Msecs) ->
     Req#request{
         timer = erlang:send_after(Msecs, self(), {request_timeout, Req})
     }.
+
+-spec cancel_req_timer(request()) -> request().
+cancel_req_timer(Req = #request{timer = Timer}) when is_reference(Timer) ->
+    _ = erlang:cancel_timer(Timer),
+    Req#request{timer = undefined};
+cancel_req_timer(Req) ->
+    Req.
 
 %%
 
